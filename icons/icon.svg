@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="280 30 120 120" width="512" height="512">
+<rect x="280" y="30" width="120" height="120" rx="26" fill="#5E5E5E"/>
+<rect x="287" y="40" width="106" height="21" fill="#FFFFFF"/>
+<text x="340" y="56" text-anchor="middle" font-family="DejaVu Sans" font-weight="bold" font-size="15" fill="#5E5E5E">Maniobras</text>
+<line x1="340" y1="61" x2="315" y2="91" stroke="#FFFFFF" stroke-width="2"/>
+<line x1="340" y1="61" x2="365" y2="91" stroke="#FFFFFF" stroke-width="2"/>
+<rect x="303" y="91" width="74" height="30" rx="5" fill="#FFFFFF"/>
+<rect x="311" y="97" width="10" height="9" rx="1" fill="#5E5E5E"/>
+<rect x="327" y="97" width="10" height="9" rx="1" fill="#5E5E5E"/>
+<rect x="343" y="97" width="10" height="9" rx="1" fill="#5E5E5E"/>
+<rect x="359" y="97" width="10" height="9" rx="1" fill="#5E5E5E"/>
+<circle cx="317" cy="123" r="5" fill="#D6D6D6"/>
+<circle cx="363" cy="123" r="5" fill="#D6D6D6"/>
+</svg>

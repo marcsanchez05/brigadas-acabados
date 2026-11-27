@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#5E5E5E">
+<meta name="description" content="Notas de máquinas: fotos, audios y textos.">
+<title>Brigadas Acabados</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/favicon-64.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header id="bar">
+  <div id="bar-left"></div>
+  <div id="bar-title"></div>
+  <div id="bar-right"></div>
+</header>
+
+<main id="main"><p class="loading">Cargando…</p></main>
+
+<div id="viewer" hidden>
+  <div class="v-top">
+    <button id="v-close" class="btn btn-dark">✕ Cerrar</button>
+    <span id="v-count"></span>
+    <button id="v-rot" class="btn btn-dark">↻ Girar</button>
+  </div>
+  <div id="v-stage"><img id="v-img" alt=""></div>
+  <div class="v-bottom">
+    <button id="v-prev" class="btn btn-dark">◀ Anterior</button>
+    <button id="v-zoom" class="btn btn-dark">＋ Ampliar</button>
+    <button id="v-next" class="btn btn-dark">Siguiente ▶</button>
+  </div>
+</div>
+
+<div id="player" hidden>
+  <div class="p-info"><span id="p-label"></span><span id="p-time">0:00 / 0:00</span></div>
+  <input id="p-seek" type="range" min="0" max="1000" value="0" aria-label="Posición del audio">
+  <div class="p-buttons">
+    <button id="p-prev" class="btn" aria-label="Audio anterior">⏮</button>
+    <button id="p-play" class="btn btn-primary p-play">▶ Escuchar</button>
+    <button id="p-next" class="btn" aria-label="Audio siguiente">⏭</button>
+  </div>
+</div>
+
+<div id="modal-back" hidden><div id="modal" role="dialog" aria-modal="true"></div></div>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<input id="in-camera" type="file" accept="image/*" capture="environment" hidden>
+<input id="in-gallery" type="file" accept="image/*" multiple hidden>
+<input id="in-import" type="file" accept=".zip,application/zip,application/x-zip-compressed" hidden>
+<input id="in-folder" type="file" webkitdirectory multiple hidden>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
