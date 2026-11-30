@@ -1,5 +1,5 @@
 // Permite abrir la app sin conexión. Al cambiar algo de la app, sube el número de VERSION.
-const VERSION = 'v1.3.0';
+const VERSION = 'v1.3.1';
 const APP = 'app-' + VERSION;
 const LIBS = 'libs-v1';
 const FILES = [
