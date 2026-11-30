@@ -1,6 +1,6 @@
 // Preparar el paquete desde la carpeta original (se usa en el ordenador, con Chrome).
 import * as db from './db.js';
-import { readZipEntries, readZipEntry } from './zip.js';
+import { readZipEntries, readZipEntry, ZipWriter } from './zip.js';
 import { processImage, audioInfo, dateFromName, now } from './data.js';
 
 const MIXED = 'solo fotos del móvil para añadir a los montajes';
@@ -112,31 +112,9 @@ export async function run(plan, onProgress) {
   await db.batch(folderOps);
   report.folders = sortedDirs.length;
 
-  // Contenido de los .zip de WhatsApp: se saca a la misma carpeta, sin repetir lo que ya está
-  const extra = [];
-  for (const z of plan.zips) {
-    try {
-      const d = dirOf(z.rel);
-      const siblings = [...plan.photos, ...plan.audios].filter(f => dirOf(f.rel) === d);
-      const known = new Set();
-      for (const s of siblings) known.add(s.file.size + ':' + await hashBlob(s.file));
-      for (const e of await readZipEntries(z.file)) {
-        const ex = ext(e.name);
-        if (!IMG.includes(ex) && !AUD.includes(ex)) continue;
-        const blob = await readZipEntry(z.file, e, MIME[ex] || (ex === 'png' ? 'image/png' : 'image/jpeg'));
-        const key = blob.size + ':' + await hashBlob(blob);
-        if (known.has(key)) { report.zipDuplicates++; continue; }
-        known.add(key);
-        const name = baseOf(e.name);
-        const file = new File([blob], name, { type: blob.type, lastModified: z.file.lastModified });
-        const item = { rel: d + '/' + name, file, fromZip: z.rel };
-        IMG.includes(ex) ? plan.photos.push(item) : plan.audios.push(item);
-        report.fromZips++;
-      }
-    } catch (err) { report.errors.push({ rel: z.rel, why: 'No se pudo abrir el .zip' }); }
-  }
-
+  await expandZips(plan, report);
   const total = plan.photos.length + plan.audios.length;
+
   let done = 0;
   const tick = (label) => onProgress && onProgress(++done, total, label);
 
@@ -181,4 +159,85 @@ export async function run(plan, onProgress) {
   }
   await db.setMeta('preparedAt', now());
   return report;
+}
+
+// Contenido de los .zip de WhatsApp: se saca a la misma carpeta, sin repetir lo que ya está
+async function expandZips(plan, report) {
+  for (const z of plan.zips) {
+    try {
+      const d = dirOf(z.rel);
+      const siblings = [...plan.photos, ...plan.audios].filter(f => dirOf(f.rel) === d);
+      const known = new Set();
+      for (const s of siblings) known.add(s.file.size + ':' + await hashBlob(s.file));
+      for (const e of await readZipEntries(z.file)) {
+        const ex = ext(e.name);
+        if (!IMG.includes(ex) && !AUD.includes(ex)) continue;
+        const blob = await readZipEntry(z.file, e, MIME[ex] || (ex === 'png' ? 'image/png' : 'image/jpeg'));
+        const key = blob.size + ':' + await hashBlob(blob);
+        if (known.has(key)) { report.zipDuplicates++; continue; }
+        known.add(key);
+        const name = baseOf(e.name);
+        const file = new File([blob], name, { type: blob.type, lastModified: z.file.lastModified });
+        const item = { rel: d + '/' + name, file, fromZip: z.rel };
+        IMG.includes(ex) ? plan.photos.push(item) : plan.audios.push(item);
+        report.fromZips++;
+      }
+    } catch (err) { report.errors.push({ rel: z.rel, why: 'No se pudo abrir el .zip' }); }
+  }
+  plan.zips = [];
+}
+
+// Los archivos sueltos de la carpeta principal van a una carpeta con el nombre de la carpeta elegida
+const addDir = (rel) => { const d = dirOf(rel); return d === 'Archivos sueltos' ? '' : d; };
+
+// ---- Crear un archivo «para añadir» a partir de una carpeta nueva ----
+// No usa ni cambia los datos de la app de este equipo: todo va directo al archivo.
+export async function buildAddPackage(plan, { transcribe = false, onProgress } = {}) {
+  const report = { photosOk: 0, audiosOk: 0, errors: [], fromZips: 0, zipDuplicates: 0, texts: 0, textError: '' };
+  await expandZips(plan, report);
+  const zw = new ZipWriter();
+  const items = [];
+  const total = plan.photos.length + plan.audios.length;
+  let done = 0, n = 0;
+  const tick = (label) => onProgress && onProgress(++done, total, label);
+  for (const f of plan.photos) {
+    try {
+      const p = await processImage(f.file);
+      const k = 'n' + (++n);
+      await zw.add(`data/${k}.jpg`, p.full);
+      await zw.add(`data/${k}.thumb.jpg`, p.thumb);
+      const name = baseOf(f.rel);
+      items.push({ k, kind: 'photo', dir: addDir(f.rel), name, date: dateFromName(name, f.file.lastModified), w: p.w, h: p.h });
+      report.photosOk++;
+    } catch (err) { report.errors.push({ rel: f.rel, why: 'La foto no se puede abrir' }); }
+    tick(f.rel);
+  }
+  let asr = null;
+  if (transcribe) asr = await import('./asr.js');
+  for (const f of plan.audios) {
+    try {
+      const e = ext(f.rel);
+      const mime = MIME[e] || f.file.type || 'audio/ogg';
+      const blob = new Blob([f.file], { type: mime });
+      const info = await audioInfo(blob);
+      if (!(info.duration > 0)) throw new Error('vacío');
+      let text = '';
+      if (asr && !report.textError) {
+        onProgress && onProgress(done, total, 'Pasando a texto: ' + baseOf(f.rel));
+        try { text = (await asr.transcribeBlob(blob)) || ''; if (text) report.texts++; }
+        catch (err) { report.textError = err.message || 'error'; }
+      }
+      const k = 'n' + (++n);
+      await zw.add(`data/${k}.${e === 'opus' ? 'ogg' : e}`, blob);
+      const name = baseOf(f.rel);
+      items.push({ k, kind: 'audio', dir: addDir(f.rel), name, mime, file: `data/${k}.${e === 'opus' ? 'ogg' : e}`, date: dateFromName(name, f.file.lastModified), duration: info.duration, text, textStatus: text ? 'auto' : 'pending' });
+      report.audiosOk++;
+    } catch (err) { report.errors.push({ rel: f.rel, why: 'El audio no se puede reproducir' }); }
+    tick(f.rel);
+  }
+  const dirs = new Set(plan.dirs);
+  for (const it of items) { let d = it.dir; while (d) { dirs.add(d); d = dirOf(d); } }
+  const manifest = { app: 'brigadas-acabados', version: 1, kind: 'add', rootName: plan.rootName, createdAt: now(), dirs: [...dirs].sort(), items };
+  await zw.add('manifest.json', JSON.stringify(manifest));
+  return { blob: zw.finish(), report, manifest };
 }

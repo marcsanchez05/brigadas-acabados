@@ -102,9 +102,19 @@ export async function readZipEntries(file) {
     if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
   }
   if (eocd < 0) throw new Error('NOT_ZIP');
-  const count = tail.getUint16(eocd + 10, true);
-  const cdSize = tail.getUint32(eocd + 12, true);
-  const cdOffset = tail.getUint32(eocd + 16, true);
+  let count = tail.getUint16(eocd + 10, true);
+  let cdSize = tail.getUint32(eocd + 12, true);
+  let cdOffset = tail.getUint32(eocd + 16, true);
+  // ZIP64 (archivos muy grandes o con muchos elementos, como un chat de WhatsApp enorme)
+  if ((count === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) && eocd >= 20 && tail.getUint32(eocd - 20, true) === 0x07064b50) {
+    const z64off = Number(tail.getBigUint64(eocd - 20 + 8, true));
+    const z = new DataView(await file.slice(z64off, z64off + 56).arrayBuffer());
+    if (z.getUint32(0, true) === 0x06064b50) {
+      count = Number(z.getBigUint64(32, true));
+      cdSize = Number(z.getBigUint64(40, true));
+      cdOffset = Number(z.getBigUint64(48, true));
+    }
+  }
   const cd = new DataView(await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
   const out = [];
   let p = 0;
@@ -112,13 +122,26 @@ export async function readZipEntries(file) {
     if (cd.getUint32(p, true) !== 0x02014b50) throw new Error('BAD_ZIP');
     const flags = cd.getUint16(p + 8, true);
     const method = cd.getUint16(p + 10, true);
-    const compSize = cd.getUint32(p + 20, true);
-    const size = cd.getUint32(p + 24, true);
+    let compSize = cd.getUint32(p + 20, true);
+    let size = cd.getUint32(p + 24, true);
     const nLen = cd.getUint16(p + 28, true);
     const xLen = cd.getUint16(p + 30, true);
     const cLen = cd.getUint16(p + 32, true);
-    const localOffset = cd.getUint32(p + 42, true);
+    let localOffset = cd.getUint32(p + 42, true);
     const nameBytes = new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nLen);
+    // Campo extra ZIP64 con tamaños/posiciones de 64 bits
+    let x = p + 46 + nLen;
+    const xEnd = x + xLen;
+    while (x + 4 <= xEnd) {
+      const id = cd.getUint16(x, true), len = cd.getUint16(x + 2, true);
+      if (id === 0x0001) {
+        let q = x + 4;
+        if (size === 0xFFFFFFFF) { size = Number(cd.getBigUint64(q, true)); q += 8; }
+        if (compSize === 0xFFFFFFFF) { compSize = Number(cd.getBigUint64(q, true)); q += 8; }
+        if (localOffset === 0xFFFFFFFF) { localOffset = Number(cd.getBigUint64(q, true)); q += 8; }
+      }
+      x += 4 + len;
+    }
     // WhatsApp y Windows a veces no marcan UTF-8; probamos UTF-8 y si falla, latin1.
     let name;
     try { name = new TextDecoder('utf-8', { fatal: true }).decode(nameBytes); }

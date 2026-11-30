@@ -3,7 +3,7 @@ import * as db from './db.js';
 import * as data from './data.js';
 import * as asr from './asr.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.3.0';
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const main = $('#main');
@@ -129,12 +129,16 @@ function stateFromHash() {
   if (p.get('f')) return { view: 'folder', id: p.get('f') };
   if (p.has('ajustes')) return { view: 'settings' };
   if (p.has('preparar')) return { view: 'prep' };
+  if (p.has('whatsapp')) return { view: 'wa' };
+  if (p.has('anadir')) return { view: 'addprep' };
   return { view: 'home' };
 }
 function hashFor(s) {
   if (s.view === 'folder') return '#f=' + encodeURIComponent(s.id);
   if (s.view === 'settings') return '#ajustes';
   if (s.view === 'prep') return '#preparar';
+  if (s.view === 'wa') return '#whatsapp';
+  if (s.view === 'addprep') return '#anadir';
   return '#';
 }
 function go(s, replace = false) {
@@ -171,6 +175,8 @@ async function render(s) {
     if (s.view === 'folder') await renderFolder(s.id, s.keepScroll);
     else if (s.view === 'settings') await renderSettings();
     else if (s.view === 'prep') await renderPrep();
+    else if (s.view === 'wa') await renderWa();
+    else if (s.view === 'addprep') await renderAddPrep();
     else await renderHome();
   } catch (e) {
     console.error(e);
@@ -234,6 +240,7 @@ async function renderHomeBody() {
 }
 
 function folderRow(f, s) {
+  if (f.inbox) return `<button class="row inbox" data-id="${esc(f.id)}"><span class="ico" style="font-size:24px;text-align:center">📥</span><div class="txt"><div class="name">${esc(f.name)}</div><div class="sub">${s && s.folders ? plural(s.folders, 'nota pendiente', 'notas pendientes') : 'Nada pendiente'}</div></div><span class="chev">›</span></button>`;
   return `<button class="row" data-id="${esc(f.id)}">${FOLDER_SVG}<div class="txt"><div class="name">${esc(f.name)}</div><div class="sub">${esc(summaryText(s))}</div></div><span class="chev">›</span></button>`;
 }
 function bindFolderRows(root) {
@@ -284,6 +291,7 @@ async function renderFolder(id, keepScroll) {
 
   const crumbs = path.length ? `<div class="crumbs">${path.map(p => `<button data-id="${esc(p.id)}">${esc(p.name)}</button>`).join(' › ')} ›</div>` : '';
   main.innerHTML = `${crumbs}<h1 class="ftitle">${esc(folder.name)}</h1>
+    <div id="f-classify"></div>
     <div id="f-actions"></div>
     ${kids.length ? `<h2 class="sec">Carpetas (${kids.length})</h2><div class="list">${kids.map(f => folderRow(f, sums.get(f.id))).join('')}</div>` : ''}
     ${photos.length ? `<h2 class="sec">Fotos (${photos.length})</h2><div class="grid" id="grid">${photos.map((p, i) => `<button class="tile" data-i="${i}" aria-label="Foto ${i + 1}"><img alt="" data-id="${esc(p.id)}"><span class="chk" hidden>✓</span></button>`).join('')}</div>` : ''}
@@ -304,6 +312,62 @@ async function renderFolder(id, keepScroll) {
   }
   setupPlayer(audios);
   updateSelectionUI();
+  renderClassify(folder, kids, items);
+}
+
+// ---------------- Clasificar lo importado de WhatsApp ----------------
+async function inboxNotes(inboxId) { return (await data.listChildren(inboxId)).filter(f => f.note); }
+async function renderClassify(folder, kids, items) {
+  const box = $('#f-classify'); if (!box) return;
+  if (folder.inbox) {
+    const notes = kids.filter(k => k.note);
+    const pend = (await db.getAll('items')).filter(i => i.kind === 'audio' && i.textStatus === 'pending' && String(i.source || '').startsWith('wa:')).length;
+    box.innerHTML = `<div class="card"><h3>📥 Por clasificar</h3>
+      <p>${notes.length ? `Hay ${plural(notes.length, 'nota', 'notas')} de WhatsApp sin clasificar. Ábrelas una a una y decide dónde va cada una.` : '¡Todo clasificado! 👍'}</p>
+      ${notes.length ? `<button class="btn btn-primary btn-block" id="c-start">▶ Empezar a clasificar</button>` : ''}
+      ${pend ? `<button class="btn btn-block" id="c-asr" style="margin-top:8px">📝 Pasar a texto sus audios (${pend}) · mejor con wifi</button>` : ''}</div>`;
+    if ($('#c-start')) $('#c-start').onclick = () => go({ view: 'folder', id: notes[0].id });
+    if ($('#c-asr')) $('#c-asr').onclick = () => { startAutoText(true); toast('Pasando a texto… puedes seguir usando la app.'); };
+    return;
+  }
+  if (!folder.note) { box.innerHTML = ''; return; }
+  const notes = await inboxNotes(folder.parentId);
+  const pos = notes.findIndex(n => n.id === folder.id);
+  box.innerHTML = `<div class="card" style="border:2px solid var(--accent)"><h3>¿Dónde va esta nota?</h3>
+    <p class="small">Nota ${pos + 1} de ${notes.length} por clasificar. Mira las fotos y escucha el audio.</p>
+    <div class="stack" style="display:flex;flex-direction:column;gap:8px">
+      <button class="btn btn-primary" id="c-exist">✅ A una máquina que ya existe</button>
+      <button class="btn btn-primary" id="c-new">🆕 Es una máquina nueva</button>
+      <div class="btn-row"><button class="btn" id="c-skip">⏭ Dejar para luego</button><button class="btn" id="c-del" style="color:var(--danger)">🗑 No sirve</button></div>
+    </div></div>`;
+  const next = async () => {
+    const list = await inboxNotes(folder.parentId);
+    const after = list.find(n => (n.order ?? 0) > (folder.order ?? 0) && n.id !== folder.id) || list.find(n => n.id !== folder.id);
+    stopPlayer(true);
+    if (after) go({ view: 'folder', id: after.id }, true);
+    else { toast('¡Todo clasificado! 👍'); go({ view: 'folder', id: folder.parentId }, true); }
+  };
+  $('#c-skip').onclick = next;
+  $('#c-del').onclick = async () => {
+    if (!(await confirmBox('¿Borrar esta nota?', `Se borrarán sus ${plural(items.length, 'archivo', 'archivos')}. Úsalo solo si no es de una máquina (fotos personales, repetidas…).`, 'Sí, borrar', true))) return;
+    await data.deleteNote(folder.id); toast('Nota borrada'); next();
+  };
+  $('#c-exist').onclick = async () => {
+    const dest = await pickFolderModal('¿A qué máquina va?', null, { okLabel: 'Añadir aquí', excludeId: folder.parentId });
+    if (!dest) return;
+    const path = await data.folderPath(dest);
+    if (!(await confirmBox('¿Añadir a esta máquina?', `${plural(items.length, 'archivo', 'archivos')} → ${path.map(p => p.name).join(' › ')}`, 'Sí, añadir'))) return;
+    try { await data.mergeFolderInto(folder.id, dest); toast('Añadido a «' + path[path.length - 1].name + '»', { label: 'Ver', onClick: () => go({ view: 'folder', id: dest }) }); next(); }
+    catch (e) { toast(e.message); }
+  };
+  $('#c-new').onclick = async () => {
+    const parent = await pickFolderModal('¿En qué sección va la máquina nueva?', null, { okLabel: 'Ponerla aquí', allowRoot: true, excludeId: folder.parentId });
+    if (parent === null) return;
+    const name = await promptBox('Nombre de la máquina', '', 'Guardar', 'Por ejemplo: bogies nave 2');
+    if (!name) return;
+    try { await data.moveFolder(folder.id, parent || null, name); toast('Máquina «' + name + '» creada', { label: 'Ver', onClick: () => go({ view: 'folder', id: folder.id }) }); next(); }
+    catch (e) { toast(e.message); }
+  };
 }
 
 function loadThumbs() {
@@ -324,16 +388,20 @@ function renderActions() {
   if (c.selecting) {
     box.innerHTML = `<div class="selbar"><div class="count" id="sel-count"></div>
       <div class="btn-row"><button class="btn" id="s-all">Todas</button><button class="btn btn-primary" id="s-move">Mover a…</button><button class="btn btn-danger" id="s-del">Borrar</button><button class="btn" id="s-cancel">Cancelar</button></div></div>`;
-    $('#s-all').onclick = () => { if (c.selected.size === c.photos.length) c.selected.clear(); else c.photos.forEach(p => c.selected.add(p.id)); updateSelectionUI(); };
+    $('#s-all').onclick = () => {
+      const all = [...c.photos, ...c.audios];
+      if (c.selected.size === all.length) c.selected.clear(); else all.forEach(x => c.selected.add(x.id));
+      updateSelectionUI();
+    };
     $('#s-cancel').onclick = () => { c.selecting = false; c.selected.clear(); renderActions(); updateSelectionUI(); };
     $('#s-move').onclick = movePhotosFlow;
     $('#s-del').onclick = deletePhotosFlow;
   } else {
     box.innerHTML = `<div class="actions"><button class="btn btn-primary" id="a-add">＋ Añadir</button>
-      <button class="btn" id="a-sel" ${c.photos.length ? '' : 'disabled'}>Seleccionar</button>
+      <button class="btn" id="a-sel" ${c.photos.length || c.audios.length ? '' : 'disabled'}>Seleccionar</button>
       <button class="btn" id="a-more">⋯ Más</button></div>`;
     $('#a-add').onclick = addFlow;
-    $('#a-sel').onclick = () => { c.selecting = true; renderActions(); updateSelectionUI(); toast('Toca las fotos que quieras mover o borrar'); };
+    $('#a-sel').onclick = () => { c.selecting = true; renderActions(); updateSelectionUI(); toast('Toca las fotos y audios que quieras mover o borrar'); };
     $('#a-more').onclick = folderMenu;
   }
 }
@@ -345,10 +413,20 @@ function updateSelectionUI() {
     t.classList.toggle('sel', sel);
     const chk = t.querySelector('.chk'); chk.hidden = !c.selecting; chk.textContent = sel ? '✓' : '';
   });
+  main.querySelectorAll('.audio').forEach(li => {
+    const a = c.audios[+li.dataset.i]; if (!a) return;
+    const sel = c.selecting && c.selected.has(a.id);
+    li.classList.toggle('sel', sel);
+    const chk = li.querySelector('.a-chk'); if (chk) { chk.hidden = !c.selecting; chk.textContent = sel ? '✓' : ''; }
+  });
   const n = $('#sel-count');
-  if (n) n.textContent = c.selected.size ? `${plural(c.selected.size, 'foto seleccionada', 'fotos seleccionadas')}` : 'Toca las fotos para seleccionarlas';
+  if (n) n.textContent = c.selected.size ? selText(c) + ' seleccionados' : 'Toca las fotos y audios para seleccionarlos';
   const mv = $('#s-move'), dl = $('#s-del');
   if (mv) mv.disabled = dl.disabled = !c.selected.size;
+}
+function selText(c) {
+  const ph = c.photos.filter(p => c.selected.has(p.id)).length, au = c.audios.filter(a => c.selected.has(a.id)).length;
+  return [ph ? plural(ph, 'foto', 'fotos') : '', au ? plural(au, 'audio', 'audios') : ''].filter(Boolean).join(' y ');
 }
 function onTileClick(e) {
   const t = e.target.closest('.tile'); if (!t) return;
@@ -372,16 +450,21 @@ function renderAudioList() {
       else textHtml = `<div class="a-text none">Este audio no tiene texto. Puedes escribirlo con «⋯ → Corregir texto».</div>`;
     }
     return `<li class="audio ${player.index === i && player.folderId === c.id ? 'playing' : ''}" data-i="${i}">
-      <div class="a-head"><button class="a-play" aria-label="Escuchar audio ${i + 1}">${player.index === i && player.folderId === c.id && !player.audio.paused ? '⏸' : '▶'}</button>
+      <div class="a-head"><span class="a-chk" hidden></span><button class="a-play" aria-label="Escuchar audio ${i + 1}">${player.index === i && player.folderId === c.id && !player.audio.paused ? '⏸' : '▶'}</button>
       <div class="a-info"><div class="a-title">Audio ${i + 1}${a.textStatus === 'edited' ? '<span class="chip">texto corregido</span>' : ''}</div><div class="a-sub">${fmtTime(a.duration)} · ${fmtDate(a.date)}</div></div>
       <button class="a-more" aria-label="Opciones del audio ${i + 1}">⋯</button></div>${textHtml}</li>`;
   }).join('');
   ol.querySelectorAll('.audio').forEach(li => {
     const i = +li.dataset.i;
-    li.querySelector('.a-play').onclick = () => (player.index === i && player.folderId === c.id) ? togglePlay() : playIndex(i);
-    li.querySelector('.a-info').onclick = () => (player.index === i && player.folderId === c.id) ? togglePlay() : playIndex(i);
+    const play = () => (player.index === i && player.folderId === c.id) ? togglePlay() : playIndex(i);
+    // En modo «Seleccionar», tocar el audio lo marca/desmarca
+    const toggleSel = () => { const id = c.audios[i].id; c.selected.has(id) ? c.selected.delete(id) : c.selected.add(id); updateSelectionUI(); };
+    li.querySelector('.a-play').onclick = () => c.selecting ? toggleSel() : play();
+    li.querySelector('.a-info').onclick = () => c.selecting ? toggleSel() : play();
+    li.querySelector('.a-chk').onclick = toggleSel;
     li.querySelector('.a-more').onclick = () => audioMenu(i);
   });
+  updateSelectionUI();
 }
 
 async function audioMenu(i) {
@@ -389,6 +472,7 @@ async function audioMenu(i) {
   const opt = await menuBox(`Audio ${i + 1}`, [
     { label: '✏️ Corregir texto', k: 'edit' },
     { label: '🔄 Volver a pasar a texto', k: 'redo' },
+    { label: '📦 Mover este audio a otra carpeta', k: 'mv' },
     { label: '🗑 Borrar este audio', k: 'del', danger: true },
   ]);
   if (!opt) return;
@@ -399,6 +483,12 @@ async function audioMenu(i) {
     if (txt === null) return;
     await data.updateItem(a.id, { text: txt.trim(), textStatus: txt.trim() ? 'edited' : 'empty' });
     toast('Texto guardado'); refreshFolder();
+  } else if (opt.k === 'mv') {
+    const dest = await pickFolderModal('Mover el audio a…', folderCtx.folder.parentId || null);
+    if (!dest || dest === folderCtx.id) return;
+    if (player.folderId === folderCtx.id) stopPlayer(false);
+    await data.moveItems([a.id], dest);
+    toast('Audio movido', { label: 'Ir allí', onClick: () => go({ view: 'folder', id: dest }) }); refreshFolder();
   } else if (opt.k === 'redo') {
     if (a.textStatus === 'edited' && !(await confirmBox('¿Volver a pasar a texto?', 'Se perderán las correcciones que hiciste a mano.', 'Sí, volver a pasar'))) return;
     await data.updateItem(a.id, { text: '', textStatus: 'pending' });
@@ -424,6 +514,7 @@ async function folderMenu() {
   const opt = await menuBox(c.folder.name, [
     { label: '📁 Nueva carpeta dentro de esta', k: 'new' },
     { label: '✏️ Cambiar el nombre', k: 'ren' },
+    ...(!c.folder.inbox ? [{ label: '📦 Mover esta carpeta a otro sitio', k: 'mv' }, { label: '🔗 Juntar con otra carpeta (pasar todo su contenido)', k: 'merge' }] : []),
     ...(pend ? [{ label: `📝 Pasar a texto los audios pendientes (${pend})`, k: 'asr' }] : []),
     { label: '🗑 Borrar esta carpeta (solo si está vacía)', k: 'del', danger: true },
   ]);
@@ -435,6 +526,18 @@ async function folderMenu() {
     } else if (opt.k === 'ren') {
       const name = await promptBox('Cambiar el nombre', c.folder.name, 'Guardar');
       if (name && name !== c.folder.name) { await data.renameFolder(c.id, name); toast('Nombre cambiado'); refreshFolder(); }
+    } else if (opt.k === 'mv') {
+      const dest = await pickFolderModal(`Mover «${c.folder.name}» a…`, null, { allowRoot: true, excludeId: c.id });
+      if (dest === null) return;
+      const path = dest ? await data.folderPath(dest) : [];
+      if (!(await confirmBox('¿Mover la carpeta?', `«${c.folder.name}» con todo su contenido → ${path.length ? path.map(p => p.name).join(' › ') : 'Inicio (como sección)'}`, 'Sí, mover'))) return;
+      await data.moveFolder(c.id, dest || null); toast('Carpeta movida'); refreshFolder();
+    } else if (opt.k === 'merge') {
+      const dest = await pickFolderModal(`Juntar «${c.folder.name}» con…`, null, { okLabel: 'Juntar aquí', excludeId: c.id });
+      if (!dest) return;
+      const path = await data.folderPath(dest);
+      if (!(await confirmBox('¿Juntar las carpetas?', `Todo lo de «${c.folder.name}» pasará a «${path[path.length - 1].name}» y «${c.folder.name}» desaparecerá.`, 'Sí, juntar'))) return;
+      await data.mergeFolderInto(c.id, dest); toast('Carpetas juntadas'); go({ view: 'folder', id: dest }, true);
     } else if (opt.k === 'asr') { startAutoText(true); toast('Pasando a texto…'); }
     else if (opt.k === 'del') {
       if (!(await confirmBox('¿Borrar esta carpeta?', `«${c.folder.name}» está vacía y se borrará.`, 'Sí, borrar', true))) return;
@@ -533,10 +636,12 @@ async function recordFlow() {
 }
 
 // ---------- Mover y borrar fotos ----------
-async function pickFolderModal(title, startId) {
+async function pickFolderModal(title, startId, opts = {}) {
   let cur = startId || null;
+  const { allowRoot = false, excludeId = null, okLabel = 'Mover aquí' } = opts;
   const draw = async (m) => {
-    const [path, kids] = await Promise.all([cur ? data.folderPath(cur) : [], data.listChildren(cur)]);
+    const [path, kids0] = await Promise.all([cur ? data.folderPath(cur) : [], data.listChildren(cur)]);
+    const kids = kids0.filter(f => f.id !== excludeId);
     m.querySelector('.picker-path').textContent = 'Estás en: ' + (path.length ? path.map(p => p.name).join(' › ') : 'Inicio (secciones)');
     m.querySelector('.list').innerHTML = (cur ? `<button class="row" data-up="1"><span class="chev">‹</span><div class="txt"><div class="name">Subir un nivel</div></div></button>` : '') +
       (kids.length ? kids.map(f => `<button class="row" data-id="${esc(f.id)}">${FOLDER_SVG}<div class="txt"><div class="name">${esc(f.name)}</div></div><span class="chev">›</span></button>`).join('')
@@ -544,15 +649,15 @@ async function pickFolderModal(title, startId) {
     m.querySelectorAll('.row[data-id]').forEach(b => b.onclick = () => { cur = b.dataset.id; draw(m); });
     const up = m.querySelector('[data-up]');
     if (up) up.onclick = async () => { const f = await data.getFolder(cur); cur = f.parentId || null; draw(m); };
-    m.querySelector('[data-a=ok]').disabled = !cur;
+    m.querySelector('[data-a=ok]').disabled = !cur && !allowRoot;
   };
   return openModal(`<div class="picker"><h3>${esc(title)}</h3><div class="picker-path"></div><div class="list"></div>
     <div class="foot" data-newrow><button class="btn" data-a="new">＋ Nueva carpeta aquí</button></div>
-    <div class="foot"><button class="btn" data-a="no">Cancelar</button><button class="btn btn-primary" data-a="ok">Mover aquí</button></div></div>`,
+    <div class="foot"><button class="btn" data-a="no">Cancelar</button><button class="btn btn-primary" data-a="ok">${esc(okLabel)}</button></div></div>`,
   (m) => {
     draw(m);
     m.querySelector('[data-a=no]').onclick = () => closeModal(null);
-    m.querySelector('[data-a=ok]').onclick = () => closeModal(cur);
+    m.querySelector('[data-a=ok]').onclick = () => closeModal(cur || (allowRoot ? '' : null));
     m.querySelector('[data-a=new]').onclick = () => {
       const row = m.querySelector('[data-newrow]');
       row.innerHTML = `<input type="text" placeholder="Nombre de la carpeta nueva" style="flex:2 1 0"><button class="btn btn-primary" data-a="mk">Crear</button>`;
@@ -572,22 +677,26 @@ async function pickFolderModal(title, startId) {
 }
 async function movePhotosFlow() {
   const c = folderCtx; const ids = [...c.selected]; if (!ids.length) return;
-  const dest = await pickFolderModal(`Mover ${plural(ids.length, 'foto', 'fotos')} a…`, c.folder.parentId || null);
+  const what = selText(c);
+  const dest = await pickFolderModal(`Mover ${what} a…`, c.folder.parentId || null, { excludeId: c.id });
   if (!dest) return;
   if (dest === c.id) { toast('Ya están en esta carpeta'); return; }
   const destPath = await data.folderPath(dest);
-  if (!(await confirmBox('¿Mover las fotos?', `${plural(ids.length, 'foto', 'fotos')} → ${destPath.map(p => p.name).join(' › ')}`, 'Sí, mover'))) return;
+  if (!(await confirmBox('¿Mover?', `${what} → ${destPath.map(p => p.name).join(' › ')}`, 'Sí, mover'))) return;
+  if (player.folderId === c.id && c.audios.some(a => c.selected.has(a.id))) stopPlayer(false);
   await data.moveItems(ids, dest);
   c.selecting = false; c.selected.clear();
-  toast(`${plural(ids.length, 'foto movida', 'fotos movidas')}`, { label: 'Ir allí', onClick: () => go({ view: 'folder', id: dest }) });
+  toast(`Movido: ${what}`, { label: 'Ir allí', onClick: () => go({ view: 'folder', id: dest }) });
   refreshFolder();
 }
 async function deletePhotosFlow() {
   const c = folderCtx; const ids = [...c.selected]; if (!ids.length) return;
-  if (!(await confirmBox(`¿Borrar ${plural(ids.length, 'foto', 'fotos')}?`, 'No se puede deshacer.', 'Sí, borrar', true))) return;
+  const what = selText(c);
+  if (!(await confirmBox(`¿Borrar ${what}?`, 'No se puede deshacer.', 'Sí, borrar', true))) return;
+  if (player.folderId === c.id && c.audios.some(a => c.selected.has(a.id))) stopPlayer(false);
   await data.deleteItems(ids);
   c.selecting = false; c.selected.clear();
-  toast('Fotos borradas'); refreshFolder();
+  toast('Borrado: ' + what); refreshFolder();
 }
 
 // ---------------- Visor de fotos ----------------
@@ -786,17 +895,28 @@ async function backupFlow() {
   const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
   const fname = `Brigadas-Acabados-${opt.k === 'inc' ? 'copia-nuevo' : 'copia-completa'}-${stamp}.zip`;
   const file = new File([res.blob], fname, { type: 'application/zip' });
-  const canShare = navigator.canShare && navigator.canShare({ files: [file] });
-  const how = await menuBox(`Copia lista (${fmtSize(res.blob.size)})`, [
-    { label: '⬇️ Guardar en el teléfono (Descargas)', k: 'dl' },
-    ...(canShare ? [{ label: '📤 Enviar a Google Drive u otra app', k: 'share' }] : []),
-  ]);
-  if (!how) return;
-  if (how.k === 'dl') { downloadBlob(res.blob, fname); }
-  else { try { await navigator.share({ files: [file], title: fname }); } catch (e) { if (e.name !== 'AbortError') toast('No se pudo compartir: ' + e.message); return; } }
-  await db.setMeta('lastBackupAt', res.manifest.createdAt);
-  toast('Copia guardada');
-  renderBackupLine();
+  const canShare = !!(navigator.canShare && navigator.canShare({ files: [file] }));
+  const done = async () => { await db.setMeta('lastBackupAt', res.manifest.createdAt); toast('Copia guardada'); renderBackupLine(); };
+  const ok = await openModal(`<h3>Copia lista (${fmtSize(res.blob.size)})</h3>
+    <div class="stack">
+      <button class="btn" data-a="dl">⬇️ Guardar en el teléfono (Descargas)</button>
+      ${canShare ? '<button class="btn" data-a="sh">📤 Enviar a Google Drive u otra app</button>' : ''}
+      <div data-msg></div>
+      <button class="btn" data-a="no" style="justify-content:center">Cerrar</button>
+    </div>`, (m) => {
+    m.querySelector('[data-a=no]').onclick = () => closeModal(false);
+    m.querySelector('[data-a=dl]').onclick = () => { downloadBlob(res.blob, fname); closeModal(true); };
+    const sh = m.querySelector('[data-a=sh]');
+    if (sh) sh.onclick = () => {
+      // share() debe llamarse directamente al tocar el botón
+      navigator.share({ files: [file], title: fname }).then(() => closeModal(true)).catch((e) => {
+        if (e.name === 'AbortError') return;
+        sh.remove();
+        m.querySelector('[data-msg]').innerHTML = `<div class="note">Este móvil no deja enviar la copia directamente. Pulsa <b>«Guardar en el teléfono»</b> y después, en la app de Google Drive: <b>＋ → Subir</b> → Descargas → elige el archivo <b>${esc(fname)}</b>.</div>`;
+      });
+    };
+  });
+  if (ok) await done();
 }
 function downloadBlob(blob, name) {
   const a = document.createElement('a');
@@ -808,6 +928,10 @@ function downloadBlob(blob, name) {
 async function importFlow() {
   const [file] = await pickFiles($('#in-import'));
   if (!file) return;
+  let info;
+  try { info = await data.readManifest(file); }
+  catch (e) { toast(e.message === 'NOT_ZIP' ? 'Ese archivo no es un paquete .zip válido.' : e.message); return; }
+  if (info.manifest.kind === 'add') return addImportFlow(file, info);
   const pb = progressBox('Importando tus máquinas…', 'Puede tardar unos minutos. No cierres la app.');
   try {
     const r = await data.importBackup(file, (d, t) => pb.set(d, t));
@@ -824,10 +948,52 @@ async function importFlow() {
   }
 }
 
+async function addImportFlow(file, { byName, manifest }) {
+  const roots = (await data.listChildren(null)).filter(f => !f.inbox).map(f => data.norm(f.name));
+  const tops = [...new Set(manifest.items.map(i => i.dir.split('/')[0]).filter(Boolean))];
+  let mode = tops.some(t => roots.includes(data.norm(t))) ? 'merge' : 'section';
+  const draw = async (m) => {
+    const p = await data.planAdd(manifest, mode);
+    const list = (arr) => arr.slice(0, 40).map(x => `<li>${esc(x.split('/').join(' › '))}</li>`).join('') + (arr.length > 40 ? `<li>… y ${arr.length - 40} más</li>` : '');
+    m.querySelector('[data-body]').innerHTML = `
+      <p><b>${plural(p.photos, 'foto', 'fotos')}</b> y <b>${plural(p.audios, 'audio', 'audios')}</b> nuevos.${p.dupes ? ` <span class="small">(${plural(p.dupes, 'archivo ya estaba', 'archivos ya estaban')} y no se repite${p.dupes === 1 ? '' : 'n'})</span>` : ''}</p>
+      ${p.existing.length ? `<p class="small"><b>Se añadirán dentro de ${plural(p.existing.length, 'carpeta que ya tienes', 'carpetas que ya tienes')}:</b></p><ul class="small">${list(p.existing)}</ul>` : ''}
+      ${p.created.length ? `<p class="small"><b>Se crearán ${plural(p.created.length, 'carpeta nueva', 'carpetas nuevas')}:</b></p><ul class="small">${list(p.created)}</ul>` : ''}`;
+    m.querySelector('[data-a=ok]').disabled = !(p.photos + p.audios);
+  };
+  const ok = await openModal(`<h3>Añadir «${esc(manifest.rootName)}»</h3>
+    <p class="small">Solo se añade. No se cambia, mueve ni borra nada de lo que ya tienes.</p>
+    <div class="stack" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px">
+      <label style="display:flex;gap:10px;align-items:flex-start"><input type="radio" name="am" value="merge" ${mode === 'merge' ? 'checked' : ''} style="width:22px;height:22px;flex:0 0 auto"> <span>Repartirlo en mis carpetas (si se llaman igual, va dentro)</span></label>
+      <label style="display:flex;gap:10px;align-items:flex-start"><input type="radio" name="am" value="section" ${mode === 'section' ? 'checked' : ''} style="width:22px;height:22px;flex:0 0 auto"> <span>Ponerlo todo junto en una sección «${esc(manifest.rootName)}»</span></label>
+    </div>
+    <div data-body><p>Comprobando…</p></div>
+    <div class="foot"><button class="btn" data-a="no">Cancelar</button><button class="btn btn-primary" data-a="ok">Añadir</button></div>`,
+  (m) => {
+    draw(m);
+    m.querySelectorAll('input[name=am]').forEach(r => r.onchange = () => { mode = r.value; m.querySelector('[data-body]').innerHTML = '<p>Comprobando…</p>'; draw(m); });
+    m.querySelector('[data-a=no]').onclick = () => closeModal(false);
+    m.querySelector('[data-a=ok]').onclick = () => closeModal(true);
+  });
+  if (!ok) return;
+  const pb = progressBox('Añadiendo…', 'No cierres la app.');
+  try {
+    const r = await data.importAdd(file, byName, manifest, mode, (d, t) => pb.set(d, t));
+    pb.close();
+    await openModal(`<h3>✅ Añadido</h3><p>${plural(r.photos, 'foto', 'fotos')} y ${plural(r.audios, 'audio', 'audios')}${r.folders ? `, ${plural(r.folders, 'carpeta nueva', 'carpetas nuevas')}` : ''}.</p>
+      ${r.dupes ? `<p class="small">${plural(r.dupes, 'archivo ya estaba', 'archivos ya estaban')} y no se ha repetido.</p>` : ''}
+      <p class="small">Si algo no te convence: Ajustes → «Deshacer lo último añadido».</p>
+      <div class="foot"><button class="btn btn-primary" data-a="ok">Ver mis máquinas</button></div>`, (m) => m.querySelector('[data-a=ok]').onclick = () => closeModal(true));
+    go({ view: 'home' }, true);
+  } catch (e) { pb.close(); toast('No se pudo añadir: ' + e.message); }
+}
+
 // ---------------- Ajustes ----------------
 async function renderSettings() {
   setBar({ left: `<button class="bar-btn" id="b-back">◀ Volver</button>`, title: `<span class="t">Ajustes</span>` });
   $('#b-back').onclick = back;
+  const lastWa = await db.getMeta('lastWaImport', null);
+  const lastAdd = await db.getMeta('lastAddImport', null);
   const [st, autoText, model, last, est] = await Promise.all([data.stats(), db.getMeta('autoText', true), asr.defaultModel(), db.getMeta('lastBackupAt', 0),
     navigator.storage && navigator.storage.estimate ? navigator.storage.estimate() : Promise.resolve(null)]);
   main.innerHTML = `
@@ -837,6 +1003,14 @@ async function renderSettings() {
       <button class="btn btn-primary" id="s-backup">💾 Hacer copia de seguridad</button>
       <button class="btn" id="s-import">📥 Importar paquete o recuperar una copia</button>
     </div></div>
+  <div class="card"><h3>Añadir una carpeta nueva</h3>
+    <p class="small">Para fotos y audios que ya tengáis ordenados en una carpeta del ordenador. En el ordenador se crea un archivo «para añadir»; luego se importa en el móvil con «Importar paquete». Solo añade: no cambia nada de lo que ya hay.</p>
+    <button class="btn btn-primary btn-block" id="s-addprep">🗂 Crear archivo para añadir (en el ordenador)</button>
+    ${lastAdd ? `<button class="btn btn-block" id="s-add-undo" style="margin-top:8px">↩️ Deshacer lo último añadido («${esc(lastAdd.name)}», ${fmtDate(lastAdd.at)})</button>` : ''}</div>
+  <div class="card"><h3>Fotos y audios de WhatsApp</h3>
+    <p class="small">Añade lo que aún no está en la app desde el chat exportado. Solo añade: no cambia nada de lo que ya tienes.</p>
+    <button class="btn btn-primary btn-block" id="s-wa">💬 Importar chat de WhatsApp</button>
+    ${lastWa ? `<button class="btn btn-block" id="s-wa-undo" style="margin-top:8px">↩️ Deshacer la última importación (${fmtDate(lastWa.at)})</button>` : ''}</div>
   <div class="card"><h3>Pasar audios a texto</h3>
     <p class="small">Se hace en el propio aparato. La primera vez necesita internet para descargar el motor de texto; después funciona sin conexión.</p>
     <label style="display:flex;gap:10px;align-items:center;min-height:44px"><input type="checkbox" id="s-auto" ${autoText ? 'checked' : ''} style="width:24px;height:24px"> Pasar a texto automáticamente los audios nuevos</label>
@@ -860,6 +1034,19 @@ async function renderSettings() {
   $('#s-backup').onclick = backupFlow;
   $('#s-import').onclick = importFlow;
   $('#s-prep').onclick = () => go({ view: 'prep' });
+  $('#s-wa').onclick = () => go({ view: 'wa' });
+  $('#s-addprep').onclick = () => go({ view: 'addprep' });
+  if ($('#s-add-undo')) $('#s-add-undo').onclick = async () => {
+    if (!(await confirmBox('¿Deshacer lo último añadido?', `Se quitará lo que se añadió de «${lastAdd.name}». Lo que había antes NO se toca.`, 'Sí, deshacer', true))) return;
+    const r = await data.undoAdd(lastAdd.batch);
+    toast(`Quitados ${plural(r.items, 'archivo', 'archivos')}`); render({ view: 'settings' });
+  };
+  if ($('#s-wa-undo')) $('#s-wa-undo').onclick = async () => {
+    if (!(await confirmBox('¿Deshacer la importación?', 'Se quitará lo importado de WhatsApp que siga en «Por clasificar». Lo que ya hayas clasificado y todo lo que había antes NO se toca.', 'Sí, deshacer', true))) return;
+    const wa = await import('./waimport.js');
+    const r = await wa.undo(lastWa.batch);
+    toast(`Quitados ${plural(r.items, 'archivo', 'archivos')}`); render({ view: 'settings' });
+  };
   $('#s-auto').onchange = (e) => db.setMeta('autoText', e.target.checked);
   $('#s-model').onchange = (e) => db.setMeta('asrModel', e.target.value);
   if ($('#s-asr')) $('#s-asr').onclick = () => { startAutoText(true); toast('Pasando a texto… puedes seguir usando la app.'); };
@@ -868,6 +1055,117 @@ async function renderSettings() {
     const w = await promptBox('Escribe BORRAR para confirmar', '', 'Borrar todo');
     if ((w || '').trim().toUpperCase() !== 'BORRAR') return;
     stopPlayer(true); await db.clearAll(); toast('Todo borrado'); go({ view: 'home' }, true);
+  };
+}
+
+// ---------------- Importar chat de WhatsApp ----------------
+function toLocalInput(ms) {
+  const d = new Date(ms || Date.now()); const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function fmtDateTime(ms) { return new Date(ms).toLocaleString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+async function renderWa() {
+  setBar({ left: `<button class="bar-btn" id="b-back">◀ Volver</button>`, title: `<span class="t">Importar de WhatsApp</span>` });
+  $('#b-back').onclick = back;
+  const wa = await import('./waimport.js');
+  const last = await db.getMeta('lastBackupAt', 0);
+  main.innerHTML = `
+    <div class="note"><b>Por seguridad</b>, haz antes una copia completa. ${last ? `(Última: ${fmtDate(last)})` : '(Aún no has hecho ninguna.)'}
+      <div style="margin-top:8px"><button class="btn" id="wa-backup">💾 Hacer copia ahora</button></div></div>
+    <div class="card"><h3>1. Elige el chat exportado</h3>
+      <p>Elige el archivo <b>.zip</b> del chat. Si WhatsApp lo guardó como archivos sueltos, elige <b>todos</b> (el .txt y las fotos y audios).</p>
+      <p class="small">Esto solo <b>añade</b> cosas nuevas en una carpeta «Por clasificar». No cambia ni borra nada de lo que ya hay en la app.</p>
+      <button class="btn btn-primary btn-block" id="wa-pick">💬 Elegir el chat exportado</button></div>
+    <div id="wa-body"></div>`;
+  $('#wa-backup').onclick = backupFlow;
+  $('#wa-pick').onclick = async () => {
+    const files = await pickFiles($('#in-wa'));
+    if (!files.length) return;
+    const body = $('#wa-body');
+    body.innerHTML = `<div class="card"><p>Leyendo el chat… (si es muy grande puede tardar un poco)</p></div>`;
+    let src;
+    try { src = await wa.openSource(files); }
+    catch (e) { body.innerHTML = `<div class="card"><p>No se pudo leer: ${esc(e.message === 'NOT_ZIP' ? 'el archivo no es un .zip válido' : e.message)}</p></div>`; return; }
+    const cutoff0 = await wa.suggestedCutoff();
+    const show = async (cutoff) => {
+      body.innerHTML = `<div class="card"><p>Comprobando qué es nuevo…</p></div>`;
+      const plan = await wa.analyze(src, cutoff);
+      const sk = plan.skipped;
+      body.innerHTML = `<div class="card"><h3>2. Esto es lo que se va a añadir</h3>
+        <p>Lo último que ya está clasificado en la app es del <b>${cutoff0 ? fmtDateTime(cutoff0) : '—'}</b>. Solo se coge lo enviado <b>después de</b>:</p>
+        <input type="datetime-local" id="wa-cut" value="${toLocalInput(cutoff)}" style="width:100%;min-height:48px;border:2px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px">
+        <ul>
+          <li><b>${plural(plan.photos, 'foto nueva', 'fotos nuevas')}</b> y <b>${plural(plan.audios, 'audio nuevo', 'audios nuevos')}</b>, agrupados en <b>${plural(plan.groups.length, 'nota', 'notas')}</b></li>
+          <li class="small">Se ignoran ${plural(sk.old, 'archivo anterior', 'archivos anteriores')} a esa fecha (ya clasificados)</li>
+          ${plan.dupes ? `<li class="small">Se ignoran ${plural(plan.dupes, 'archivo que ya está', 'archivos que ya están')} en la app</li>` : ''}
+          ${sk.other ? `<li class="small">Se ignoran ${plural(sk.other, 'vídeo, sticker o documento', 'vídeos, stickers o documentos')}</li>` : ''}
+        </ul>
+        ${!plan.hasChatText ? `<div class="note">No se ha encontrado el texto del chat (.txt): las fechas saldrán solo por día y las notas pueden quedar menos ajustadas. Si puedes, elige también el .txt.</div>` : ''}
+        ${plan.groups.length ? `<button class="btn btn-primary btn-block" id="wa-go">📥 Añadir ${plural(plan.groups.length, 'nota', 'notas')} a «Por clasificar»</button>` : `<p class="okline">No hay nada nuevo que añadir.</p>`}
+      </div><div id="wa-run"></div>`;
+      $('#wa-cut').onchange = (e) => { const t = new Date(e.target.value).getTime(); if (t) show(t); };
+      if ($('#wa-go')) $('#wa-go').onclick = async () => {
+        $('#wa-go').disabled = true; $('#wa-pick').disabled = true; $('#wa-cut').disabled = true;
+        $('#wa-run').innerHTML = `<div class="card"><h3>3. Añadiendo…</h3><p>No cierres la app.</p><div class="progress"><div id="wr-bar"></div></div><div class="small" id="wr-lbl"></div></div>`;
+        const r = await wa.run(plan, (d, t, label) => { $('#wr-bar').style.width = Math.round(d / t * 100) + '%'; $('#wr-lbl').textContent = `${d} de ${t} · ${label}`; });
+        $('#wa-run').innerHTML = `<div class="card"><h3>4. Listo</h3>
+          <p class="okline">✓ ${plural(r.photos, 'foto', 'fotos')} y ${plural(r.audios, 'audio', 'audios')} añadidos en ${plural(r.notes, 'nota', 'notas')} dentro de «Por clasificar».</p>
+          ${r.errors.length ? `<div class="errlist">No se pudieron abrir: ${esc(r.errors.join(', '))}</div>` : ''}
+          <p class="small">Si algo no te convence, en Ajustes puedes «Deshacer la última importación» (solo quita lo que siga sin clasificar).</p>
+          <button class="btn btn-primary btn-block" id="wr-go">📥 Ir a «Por clasificar»</button></div>`;
+        $('#wr-go').onclick = async () => {
+          const inbox = (await data.listChildren(null)).find(f => f.inbox);
+          go({ view: 'folder', id: inbox.id }, true);
+        };
+      };
+    };
+    show(cutoff0);
+  };
+}
+
+// ---------------- Crear archivo «para añadir» (ordenador) ----------------
+async function renderAddPrep() {
+  setBar({ left: `<button class="bar-btn" id="b-back">◀ Volver</button>`, title: `<span class="t">Añadir carpeta nueva</span>` });
+  $('#b-back').onclick = back;
+  const prep = await import('./prep.js');
+  main.innerHTML = `<div class="card"><h3>1. Elige la carpeta nueva</h3>
+    <p>Elige la carpeta donde tu padre ha ordenado las fotos y audios nuevos. La app solo la lee.</p>
+    <p class="small">Esto <b>no cambia</b> la app de este ordenador ni la del móvil: solo crea un archivo para luego añadirlo en el móvil.</p>
+    ${isMobile ? `<div class="note">Este paso está pensado para hacerse en el ordenador, con Google Chrome.</div>` : ''}
+    <button class="btn btn-primary btn-block" id="ap-pick">🗂 Elegir carpeta</button></div><div id="ap-body"></div>`;
+  $('#ap-pick').onclick = async () => {
+    let src;
+    try {
+      if (prep.canPickDirectory()) src = await prep.pickWithHandle();
+      else { const files = await pickFiles($('#in-folder')); if (!files.length) return; src = prep.fromFileList(files); }
+    } catch (e) { if (e.name !== 'AbortError') toast('No se pudo leer la carpeta: ' + e.message); return; }
+    const plan = prep.analyze(src);
+    const sk = plan.skipped;
+    const subdirs = [...new Set([...plan.photos, ...plan.audios, ...plan.zips].map(f => f.rel.split('/')[0]))].filter(d => plan.dirs.includes(d));
+    $('#ap-body').innerHTML = `<div class="card"><h3>2. Esto es lo que contiene</h3>
+      <p>Carpeta: <b>${esc(plan.rootName)}</b></p>
+      <ul><li>${plural(plan.photos.length, 'foto', 'fotos')} y ${plural(plan.audios.length, 'audio', 'audios')}${plan.zips.length ? ` (+ ${plural(plan.zips.length, '.zip de WhatsApp', '.zip de WhatsApp')})` : ''}</li>
+      <li class="small">Carpetas de primer nivel: ${esc(subdirs.slice(0, 12).join(', ') || '—')}${subdirs.length > 12 ? '…' : ''}</li></ul>
+      <p class="small">No se meten: ${[sk.videos.length ? plural(sk.videos.length, 'vídeo', 'vídeos') : '', sk.twins.length ? plural(sk.twins.length, 'audio repetido (.mp3)', 'audios repetidos (.mp3)') : '', sk.system ? plural(sk.system, 'archivo del sistema', 'archivos del sistema') : '', sk.unknown.length ? plural(sk.unknown.length, 'archivo de otro tipo', 'archivos de otro tipo') : ''].filter(Boolean).join(' · ') || 'nada'}.</p>
+      <label style="display:flex;gap:10px;align-items:flex-start;margin:10px 0"><input type="checkbox" id="ap-asr" checked style="width:24px;height:24px;flex:0 0 auto"> <span>Pasar también los audios a texto ahora <span class="small">(recomendado)</span></span></label>
+      <button class="btn btn-primary btn-block" id="ap-go">▶ Crear archivo para añadir</button></div><div id="ap-run"></div>`;
+    $('#ap-go').onclick = async () => {
+      $('#ap-go').disabled = true; $('#ap-pick').disabled = true;
+      $('#ap-run').innerHTML = `<div class="card"><h3>3. Preparando…</h3><p>No cierres esta página.</p><div class="progress"><div id="ar-bar"></div></div><div class="small" id="ar-lbl"></div></div>`;
+      const offDl = asr.onStatus((st) => { if (st.download) $('#ar-lbl').textContent = `Descargando el motor de texto… ${st.download.pct}%`; });
+      const res = await prep.buildAddPackage(plan, { transcribe: $('#ap-asr').checked, onProgress: (d, t, label) => { $('#ar-bar').style.width = Math.round(d / t * 100) + '%'; $('#ar-lbl').textContent = `${d} de ${t} · ${label}`; } });
+      offDl();
+      const r = res.report;
+      const d = new Date();
+      const fname = `Brigadas-Acabados-anadir-${plan.rootName.replace(/[^\w\-]+/g, '_')}-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.zip`;
+      $('#ap-run').innerHTML = `<div class="card"><h3>4. Listo</h3>
+        <p class="okline">✓ ${plural(r.photosOk, 'foto', 'fotos')} y ${plural(r.audiosOk, 'audio', 'audios')} comprobados${r.texts ? `, ${plural(r.texts, 'texto', 'textos')} hechos` : ''}.</p>
+        ${r.textError ? `<div class="note">No se pudieron pasar a texto todos los audios (${esc(r.textError)}). Los que falten se pueden pasar después en el móvil desde Ajustes.</div>` : ''}
+        ${r.errors.length ? `<p><b>${plural(r.errors.length, 'archivo no se pudo abrir', 'archivos no se pudieron abrir')}:</b></p><div class="errlist">${r.errors.map(e => `${esc(e.rel)} — ${esc(e.why)}`).join('<br>')}</div>` : `<p class="okline">✓ Todo se abre correctamente.</p>`}
+        <p>Descarga el archivo y pásalo al móvil (a Descargas). En el móvil: Ajustes → «Importar paquete o recuperar una copia». Antes de añadir, te enseñará exactamente qué va a hacer.</p>
+        <button class="btn btn-primary btn-block" id="ar-dl">⬇️ Descargar archivo para añadir (${fmtSize(res.blob.size)})</button></div>`;
+      $('#ar-dl').onclick = () => downloadBlob(res.blob, fname);
+    };
   };
 }
 
@@ -962,7 +1260,9 @@ function showPlan(prep, src) {
 // ---------------- Arranque ----------------
 async function start() {
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('sw.js').then((reg) => {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+      reg.update().catch(() => {});
+      if (reg.waiting && navigator.serviceWorker.controller) toast('Hay una versión nueva de la app', { label: 'Actualizar', onClick: () => reg.waiting.postMessage('skipWaiting') });
       reg.addEventListener('updatefound', () => {
         const nw = reg.installing;
         nw && nw.addEventListener('statechange', () => {

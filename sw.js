@@ -1,15 +1,16 @@
 // Permite abrir la app sin conexión. Al cambiar algo de la app, sube el número de VERSION.
-const VERSION = 'v1.0.1';
+const VERSION = 'v1.3.0';
 const APP = 'app-' + VERSION;
 const LIBS = 'libs-v1';
 const FILES = [
-  './', './index.html', './styles.css', './app.js', './db.js', './data.js', './zip.js', './asr.js', './asr-worker.js', './prep.js',
+  './', './index.html', './styles.css', './app.js', './db.js', './data.js', './zip.js', './asr.js', './asr-worker.js', './prep.js', './waimport.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-192.png', './icons/maskable-512.png',
   './icons/apple-touch-icon.png', './icons/favicon-64.png',
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(APP).then(c => c.addAll(FILES)));
+  // 'reload': siempre descarga la versión nueva, nunca una copia antigua del navegador
+  e.waitUntil(caches.open(APP).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))));
 });
 self.addEventListener('message', (e) => { if (e.data === 'skipWaiting') self.skipWaiting(); });
 self.addEventListener('activate', (e) => {

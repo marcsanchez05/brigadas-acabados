@@ -30,7 +30,8 @@ export function sortItems(items) {
 // ---------- Lectura ----------
 export async function listChildren(parentId) {
   const all = await db.byIndex('folders', 'parentId', parentId === null ? '' : parentId);
-  return all.sort((a, b) => collator.compare(a.name, b.name));
+  // «Por clasificar» siempre la primera; las notas por fecha; el resto por nombre
+  return all.sort((a, b) => (b.inbox ? 1 : 0) - (a.inbox ? 1 : 0) || ((a.order ?? Infinity) - (b.order ?? Infinity)) || collator.compare(a.name, b.name));
 }
 export async function listItems(folderId) {
   return sortItems(await db.byIndex('items', 'folderId', folderId));
@@ -191,14 +192,66 @@ export async function updateItem(id, changes) {
 }
 
 export async function moveItems(ids, folderId) {
+  const dest = await db.get('folders', folderId);
+  if (!dest) throw new Error('La carpeta de destino no existe.');
   const ops = [];
   for (const id of ids) {
     const it = await db.get('items', id);
     if (!it) continue;
     it.folderId = folderId; it.updatedAt = now();
+    if (!dest.batch) delete it.batch; // ya clasificado: «deshacer importación» no lo tocará
     ops.push({ store: 'items', value: it });
   }
   await db.batch(ops);
+}
+
+async function isInside(folderId, ancestorId) {
+  let f = await db.get('folders', folderId);
+  while (f) { if (f.id === ancestorId) return true; f = f.parentId ? await db.get('folders', f.parentId) : null; }
+  return false;
+}
+
+// Mover una carpeta entera (con todo lo que tiene dentro) a otro sitio
+export async function moveFolder(id, newParentId, newName) {
+  const f = await db.get('folders', id);
+  if (!f) throw new Error('La carpeta no existe.');
+  if (newParentId && await isInside(newParentId, id)) throw new Error('No se puede mover una carpeta dentro de sí misma.');
+  const parent = newParentId ? await db.get('folders', newParentId) : null;
+  const name = (newName || f.name).trim();
+  const siblings = await listChildren(newParentId || null);
+  if (siblings.some(x => x.id !== id && norm(x.name) === norm(name))) throw new Error('Ya existe una carpeta con ese nombre allí.');
+  f.parentId = newParentId || ''; f.name = name; f.updatedAt = now();
+  if (!(parent && (parent.inbox || parent.batch))) {
+    // Sale de «Por clasificar»: pasa a ser una carpeta normal
+    delete f.note; delete f.batch; delete f.order;
+    const ops = [];
+    for (const it of await db.byIndex('items', 'folderId', id)) if (it.batch) { delete it.batch; it.updatedAt = now(); ops.push({ store: 'items', value: it }); }
+    if (ops.length) await db.batch(ops);
+  }
+  await db.put('folders', f);
+}
+
+// Juntar: pasa todo el contenido (fotos, audios y subcarpetas) a otra carpeta y quita la vacía
+export async function mergeFolderInto(srcId, targetId) {
+  if (srcId === targetId) throw new Error('Es la misma carpeta.');
+  if (await isInside(targetId, srcId)) throw new Error('No se puede juntar con una carpeta que está dentro de ella.');
+  const items = await db.byIndex('items', 'folderId', srcId);
+  await moveItems(items.map(i => i.id), targetId);
+  for (const k of await listChildren(srcId)) await moveFolder(k.id, targetId);
+  const [left, kids] = await Promise.all([db.byIndex('items', 'folderId', srcId), listChildren(srcId)]);
+  if (!left.length && !kids.length) { await db.del('folders', srcId); await tombstone([srcId]); }
+  return items.length;
+}
+
+// Borrar una nota de «Por clasificar» con lo que tenga (solo notas importadas, nunca carpetas normales)
+export async function deleteNote(id) {
+  const f = await db.get('folders', id);
+  if (!f || !f.note) throw new Error('Solo se pueden borrar así las notas de «Por clasificar».');
+  if ((await listChildren(id)).length) throw new Error('Esta nota tiene carpetas dentro.');
+  const items = await db.byIndex('items', 'folderId', id);
+  await deleteItems(items.map(i => i.id));
+  await db.del('folders', id);
+  await tombstone([id]);
 }
 
 export async function deleteItems(ids) {
@@ -333,4 +386,132 @@ export async function stats() {
     pending: items.filter(i => i.kind === 'audio' && i.textStatus === 'pending').length,
     changedSince: async (t) => items.filter(i => (i.blobAt || i.createdAt) > t || i.updatedAt > t).length,
   };
+}
+
+// ================= Añadir una carpeta nueva (archivo «para añadir») =================
+// SEGURIDAD: solo crea carpetas e ids nuevos. Nunca cambia, mueve ni borra nada existente.
+export async function readManifest(file) {
+  const entries = await readZipEntries(file);
+  const byName = new Map(entries.map(e => [e.name, e]));
+  const me = byName.get('manifest.json');
+  if (!me) throw new Error('Este archivo no es un paquete ni una copia de Brigadas Acabados.');
+  const manifest = JSON.parse(await (await readZipEntry(file, me)).text());
+  if (manifest.app !== 'brigadas-acabados') throw new Error('Este archivo no es un paquete ni una copia de Brigadas Acabados.');
+  return { byName, manifest };
+}
+
+// Busca una carpeta por su ruta de nombres (sin distinguir mayúsculas ni tildes)
+async function findPath(segs) {
+  let parent = '';
+  let f = null;
+  for (const seg of segs) {
+    const kids = (await db.byIndex('folders', 'parentId', parent)).filter(k => !k.inbox);
+    f = kids.find(k => norm(k.name).trim() === norm(seg).trim());
+    if (!f) return null;
+    parent = f.id;
+  }
+  return f;
+}
+function segsFor(manifest, dir, mode) {
+  const segs = dir ? dir.split('/') : [];
+  if (mode === 'section' || !segs.length) return [manifest.rootName, ...segs];
+  return segs;
+}
+
+// Vista previa: qué carpetas ya existen, cuáles se crearán y qué está repetido
+export async function planAdd(manifest, mode) {
+  const dirs = new Map();
+  for (const it of manifest.items) {
+    const key = segsFor(manifest, it.dir, mode).join('/');
+    if (!dirs.has(key)) dirs.set(key, { segs: segsFor(manifest, it.dir, mode), items: [] });
+    dirs.get(key).items.push(it);
+  }
+  const existing = [], created = [];
+  let dupes = 0, photos = 0, audios = 0;
+  for (const [key, d] of dirs) {
+    const f = await findPath(d.segs);
+    if (f) {
+      existing.push(key);
+      const have = new Set((await db.byIndex('items', 'folderId', f.id)).map(i => i.kind + ':' + norm(i.name)));
+      for (const it of d.items) { if (have.has(it.kind + ':' + norm(it.name))) dupes++; else it.kind === 'photo' ? photos++ : audios++; }
+    } else {
+      created.push(key);
+      for (const it of d.items) it.kind === 'photo' ? photos++ : audios++;
+    }
+  }
+  return { existing, created, dupes, photos, audios };
+}
+
+export async function importAdd(file, byName, manifest, mode, onProgress) {
+  const batch = 'add-' + Date.now().toString(36);
+  const cache = new Map();
+  async function ensure(segs) {
+    let parent = '';
+    for (let i = 0; i < segs.length; i++) {
+      const key = segs.slice(0, i + 1).join('/');
+      if (cache.has(key)) { parent = cache.get(key); continue; }
+      const kids = (await db.byIndex('folders', 'parentId', parent)).filter(k => !k.inbox);
+      let f = kids.find(k => norm(k.name).trim() === norm(segs[i]).trim());
+      if (!f) {
+        f = { id: uid(), parentId: parent, name: segs[i], batch, createdAt: now(), updatedAt: now() };
+        await db.put('folders', f);
+      }
+      cache.set(key, f.id); parent = f.id;
+    }
+    return parent;
+  }
+  const report = { photos: 0, audios: 0, dupes: 0, folders: 0, batch };
+  const before = await db.count('folders');
+  let i = 0;
+  for (const it of manifest.items) {
+    i++;
+    const folderId = await ensure(segsFor(manifest, it.dir, mode));
+    const have = (await db.byIndex('items', 'folderId', folderId)).some(x => x.kind === it.kind && norm(x.name) === norm(it.name));
+    if (have) { report.dupes++; onProgress && onProgress(i, manifest.items.length); continue; }
+    const id = uid();
+    const base = { id, folderId, kind: it.kind, name: it.name, date: it.date, batch, source: 'add:' + (it.dir ? it.dir + '/' : '') + it.name, createdAt: now(), updatedAt: now() };
+    if (it.kind === 'photo') {
+      const ef = byName.get(`data/${it.k}.jpg`), et = byName.get(`data/${it.k}.thumb.jpg`);
+      if (!ef) { onProgress && onProgress(i, manifest.items.length); continue; }
+      const ops = [{ store: 'blobs', key: id + ':full', value: await readZipEntry(file, ef, 'image/jpeg') }];
+      if (et) ops.push({ store: 'blobs', key: id + ':thumb', value: await readZipEntry(file, et, 'image/jpeg') });
+      ops.push({ store: 'items', value: { ...base, w: it.w, h: it.h } });
+      await db.batch(ops); report.photos++;
+    } else {
+      const ea = byName.get(it.file);
+      if (!ea) { onProgress && onProgress(i, manifest.items.length); continue; }
+      await db.batch([
+        { store: 'blobs', key: id + ':audio', value: await readZipEntry(file, ea, it.mime || 'audio/ogg') },
+        { store: 'items', value: { ...base, mime: it.mime, duration: it.duration, text: it.text || '', textStatus: it.textStatus || (it.text ? 'auto' : 'pending') } },
+      ]);
+      report.audios++;
+    }
+    onProgress && onProgress(i, manifest.items.length);
+  }
+  report.folders = (await db.count('folders')) - before;
+  await db.setMeta('lastAddImport', { batch, at: now(), photos: report.photos, audios: report.audios, name: manifest.rootName });
+  return report;
+}
+
+// Deshacer: quita solo lo que se añadió con ese archivo (y las carpetas que creó, si quedan vacías)
+export async function undoAdd(batch) {
+  const items = (await db.getAll('items')).filter(i => i.batch === batch);
+  const ops = [];
+  for (const it of items) {
+    ops.push({ store: 'items', op: 'del', key: it.id });
+    for (const k of [':full', ':thumb', ':audio']) ops.push({ store: 'blobs', op: 'del', key: it.id + k });
+  }
+  await db.batch(ops);
+  const folders = (await db.getAll('folders')).filter(f => f.batch === batch);
+  let removed = 0, changed = true;
+  while (changed) {
+    changed = false;
+    for (const f of folders) {
+      if (f.gone) continue;
+      const [its, kids] = await Promise.all([db.byIndex('items', 'folderId', f.id), db.byIndex('folders', 'parentId', f.id)]);
+      if (!its.length && !kids.length) { await db.del('folders', f.id); f.gone = true; removed++; changed = true; }
+    }
+  }
+  await db.setMeta('lastAddImport', null);
+  return { items: items.length, folders: removed };
 }

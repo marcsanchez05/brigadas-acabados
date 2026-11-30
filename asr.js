@@ -58,10 +58,13 @@ export async function defaultModel() {
 export async function transcribeOne(item) {
   const blob = await db.get('blobs', item.id + ':audio');
   if (!blob) throw new Error('Audio no encontrado');
+  return transcribeBlob(blob, item.id);
+}
+export async function transcribeBlob(blob, tag = 'x') {
   const audio = await decodeTo16k(blob);
   const model = MODELS[await defaultModel()].id;
   const w = getWorker();
-  const id = item.id + ':' + Date.now();
+  const id = tag + ':' + Date.now() + ':' + Math.random();
   const p = new Promise((resolve, reject) => waiters.set(id, { resolve, reject }));
   w.postMessage({ id, model, audio }, [audio.buffer]);
   return p;
